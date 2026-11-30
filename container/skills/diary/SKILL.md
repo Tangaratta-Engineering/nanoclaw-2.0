@@ -19,6 +19,7 @@ $D status                                       # 24 h totals and the next allow
 $D amend <id> --at "yesterday 10pm" --reason "he corrected the time"      # or --void; the original stays in the file
 $D render --days 7                              # the diary as markdown, newest day last (or --date 2026-10-23)
 $D export --start 2026-10-16 --end 2026-10-23   # clinician summary figures
+$D --person sam dose --drug paracetamol --units 1   # someone else's diary; --person works with every command, before or after it
 ```
 
 If a message has an arrival time, pass it as `--ref <ISO time>` before the sub-command so "just then" and "an hour ago" mean relative to when it was sent: `$D --ref 2026-10-23T14:02:00+11:00 dose --drug meloxicam --at "just then"`.
@@ -29,12 +30,20 @@ If a message has an arrival time, pass it as `--ref <ISO time>` before the sub-c
 
 ## Medication rules
 
-Limits live in `meds.json` in the data directory (see `meds.example.json`). The tool enforces per-dose maximums, minimum intervals between doses, rolling 24 h caps (combination products count toward their ingredient), same-day conflicts between NSAIDs, unit caps and stopped drugs. A dose is always recorded as reported — the diary records what was said — and breaches are reported in the first lines. Unknown drug or missing strength: ask, do not assume. Do not loosen a limit in `meds.json` yourself; change it only when the person reports a new prescription from their clinician, and say you changed it.
+Limits live in `meds.json` in the data directory (see `meds.example.json`). The tool enforces per-dose maximums, minimum intervals between doses, rolling 24 h caps (combination products count toward their ingredient), same-day conflicts between NSAIDs, unit caps and stopped drugs. A dose is always recorded as reported — the diary records what was said — and breaches are reported in the first lines. Unknown drug or missing strength: ask, do not assume. Other people have their own `people` map in `meds.json` (`{"sam": {"display_name": "Sam", "drugs": {...}}}`, same shape as `drugs`). Their limits are theirs alone and never fall back to the default person's; a drug with no limits for them is refused for both `dose` and `check`. Real limits for children must come from a pharmacist, a doctor or the packet (they depend on weight and age), never from you. Do not loosen a limit in `meds.json` yourself; change it only when the person reports a new prescription from their clinician, and say you changed it.
 
 A dose logged twice by mistake shows up as an interval breach: ask whether it was one dose, and if so `amend ... --void` the duplicate.
 
+## Other people
+
+- The top-level `drugs` and the unnamed diary belong to the default person. If it is not clear whose dose or pain it is, ask.
+- Always pass `--person <name>` for anyone else; never log someone's dose under the default person.
+- The diary records and checks the limits on file; it is not medical advice. Say so plainly if asked.
+- Next-dose question for someone with no limits on file: point to the packet, a pharmacist, or healthdirect 1800 022 222. Do not estimate.
+- Unknown person (the tool says so): ask George, never create one.
+
 ## Data
 
-`/workspace/agent/diary/entries.jsonl` is append-only (one JSON record per line); amendments are new records. It is personal health data: keep it out of git and out of messages to anyone but the person it belongs to. Back it up with the rest of `groups/`.
+`/workspace/agent/diary/entries.jsonl` is append-only (one JSON record per line); amendments are new records. Other people's entries are in `people/<name>/entries.jsonl` beside it, one file each. It is personal health data: keep it out of git and out of messages to anyone but the person it belongs to. Back it up with the rest of `groups/`.
 
 Tests: `python3 container/skills/diary/scripts/test_diary.py`.

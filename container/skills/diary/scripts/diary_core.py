@@ -77,26 +77,40 @@ def parse_when(text, ref):
 
 # ---- storage (append-only) ----------------------------------------------------------------------
 
-def _path():
-    return os.path.join(DATA, "entries.jsonl")
+_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
 
-def append(rec):
-    os.makedirs(DATA, exist_ok=True)
-    rec.setdefault("id", "e-%d" % int(dt.datetime.now().timestamp() * 1000))
+def _path(person=None):
+    """The default person keeps <DATA>/entries.jsonl; anyone else gets their own file (isolation by construction)."""
+    if person is None:
+        return os.path.join(DATA, "entries.jsonl")
+    if not _KEY_RE.match(person):
+        raise ValueError(f"invalid person key '{person}'")
+    return os.path.join(DATA, "people", person, "entries.jsonl")
+
+
+def append(rec, person=None):
+    path = _path(person)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if person is not None:
+        rec["person"] = person
+    prefix = f"{person}-" if person is not None else ""
+    rec.setdefault("id", "%se-%d" % (prefix, int(dt.datetime.now().timestamp() * 1000)))
     rec.setdefault("logged", dt.datetime.now(TZ).isoformat(timespec="seconds"))
-    with open(_path(), "a", encoding="utf-8") as f:
+    with open(path, "a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     return rec
 
 
-def load():
+def load(person=None):
     """Effective records: amendments applied, voided records dropped; nothing is ever deleted from the file."""
     try:
-        with open(_path(), encoding="utf-8") as f:
+        with open(_path(person), encoding="utf-8") as f:
             raw = [json.loads(line) for line in f if line.strip()]
     except OSError:
         return []
+    if person is not None:  # belt and braces: the file is already the person's own
+        raw = [r for r in raw if r.get("person") == person]
     by_id = {}
     for r in raw:
         if r.get("kind") == "amend":
@@ -107,6 +121,16 @@ def load():
         else:
             by_id[r["id"]] = dict(r)
     return [r for r in by_id.values() if not r.get("voided")]
+
+
+def other_people_with(entry_id, person=None):
+    """True if `entry_id` exists in any file other than `person`'s own (used only for an error hint)."""
+    keys = [None]
+    try:
+        keys += sorted(k for k in os.listdir(os.path.join(DATA, "people")) if _KEY_RE.match(k))
+    except OSError:
+        pass
+    return any(k != person and any(r["id"] == entry_id for r in load(k)) for k in keys)
 
 
 def doses(recs):
@@ -121,13 +145,61 @@ def doses(recs):
 
 # ---- medication rules ---------------------------------------------------------------------------
 
-def load_meds(path=None):
-    p = path or os.path.join(DATA, "meds.json")
+def _meds_path(path=None):
+    return path or os.path.join(DATA, "meds.json")
+
+
+def load_config(path=None):
+    """The whole private meds.json: top-level `drugs` (default person), optional `default_person`, `people`."""
+    p = _meds_path(path)
     try:
         with open(p, encoding="utf-8") as f:
-            return json.load(f)["drugs"]
-    except (OSError, KeyError, ValueError):
+            cfg = json.load(f)
+    except (OSError, ValueError):
         raise ValueError(f"medication limits not found or invalid at {p}")
+    if not isinstance(cfg, dict):
+        raise ValueError(f"medication limits not found or invalid at {p}")
+    people = cfg.get("people") or {}
+    if not isinstance(people, dict):
+        raise ValueError(f"'people' must be an object in {p}")
+    default = (cfg.get("default_person") or "").strip().lower()
+    seen = set()
+    for k, v in people.items():
+        key = k.strip().lower()
+        if key in seen:
+            raise ValueError(f"person '{key}' is listed twice in {p}")
+        seen.add(key)
+        if not _KEY_RE.match(key):
+            raise ValueError(f"invalid person key '{k}' in {p}")
+        if default and key == default:
+            raise ValueError(f"person '{key}' is also the default_person in {p}")
+        if not isinstance(v, dict):
+            raise ValueError(f"person '{k}' must be an object in {p}")
+    return cfg
+
+
+def load_meds(path=None):
+    """The default person's limits (top-level `drugs`)."""
+    p = _meds_path(path)
+    try:
+        return load_config(p)["drugs"]
+    except KeyError:
+        raise ValueError(f"medication limits not found or invalid at {p}")
+
+
+def resolve_person(cfg, name):
+    """(key or None for the default person, display name or None, that person's drugs). Never falls back across people."""
+    if name is None:
+        return None, cfg.get("default_display_name"), cfg["drugs"]
+    key = name.strip().lower()
+    default = (cfg.get("default_person") or "").strip().lower()
+    if default and key == default:
+        return None, cfg.get("default_display_name"), cfg["drugs"]
+    for k, v in (cfg.get("people") or {}).items():
+        if k.strip().lower() == key:
+            drugs = {d: x for d, x in (v.get("drugs") or {}).items() if isinstance(x, dict) and not d.startswith("_")}
+            return key, v.get("display_name") or k.strip(), drugs
+    raise ValueError(f"unknown person '{name}'; ask George, never create one")
 
 
 def _contrib(d, meds):
