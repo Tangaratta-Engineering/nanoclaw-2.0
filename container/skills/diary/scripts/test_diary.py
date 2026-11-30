@@ -5,7 +5,7 @@ import os
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 
 sys.path.insert(0, os.path.dirname(__file__))
 import diary_core as c
@@ -181,6 +181,209 @@ class Storage(unittest.TestCase):
         self.assertEqual(rc, 1)
         rc, _ = self.run_cli("dose", "--drug", "alpha", "--at", "earlier")
         self.assertEqual(rc, 1)
+
+
+class People(unittest.TestCase):
+    CFG = {
+        "default_person": "jordan",
+        "drugs": MEDS,
+        "people": {
+            "alex": {"display_name": "Alex", "drugs": {"para": {"unit_mg": 500, "min_interval_h": 4, "max_24h_mg": 4000}, "beta": {"class": "nsaid", "unit_mg": 200, "min_interval_h": 6},
+                                                       "gamma": {"class": "nsaid", "unit_mg": 200, "min_interval_h": 6},
+                                                       "combo": {"unit_mg": 530, "counts_as": {"para": 500}},
+                                                       "orphan": {"unit_mg": 100, "counts_as": {"nothere": 5}}, "bare": {"unit_mg": 10}}},
+            "pat": {"display_name": "Pat", "drugs": {"combo": {"unit_mg": 530, "min_interval_h": 4, "counts_as": {"para": 500}}}},
+            "sam": {"display_name": "Sam", "drugs": {"para": {"unit_mg": 240, "per_dose_max_mg": 300, "min_interval_h": 4, "max_24h_mg": 1200}}},
+            "kit": {"display_name": "Kit"},
+        },
+    }
+
+    def setUp(self):
+        c.DATA = tempfile.mkdtemp()
+        with open(os.path.join(c.DATA, "meds.json"), "w") as f:
+            json.dump(self.CFG, f)
+
+    def run_cli(self, *args):
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()) as err:
+            rc = cli.main(["--ref", REF.isoformat(), *args])
+        return rc, out.getvalue(), err.getvalue()
+
+    def files(self):
+        return sorted(os.path.relpath(os.path.join(d, f), c.DATA) for d, _, fs in os.walk(c.DATA) for f in fs)
+
+    def snapshot(self):
+        snap = {}
+        for f in self.files():
+            with open(os.path.join(c.DATA, f)) as fh:
+                snap[f] = fh.read()
+        return snap
+
+    def test_isolation_of_24h_totals(self):
+        self.run_cli("dose", "--drug", "para", "--units", "2", "--at", "1 hour ago")
+        _, before, _ = self.run_cli("status")
+        self.run_cli("--person", "alex", "dose", "--drug", "para", "--units", "4", "--at", "30 minutes ago")
+        _, after, _ = self.run_cli("status")
+        self.assertEqual(before, after)
+        self.assertIn("para 1000 / 4000", after)
+        _, out, _ = self.run_cli("--person", "alex", "status")
+        self.assertIn("para 2000 / 4000", out)
+        self.assertEqual(len(c.doses(c.load())), 1)
+        self.assertEqual(len(c.doses(c.load("alex"))), 1)
+        # reverse: the default person's dose does not change alex's total
+        self.run_cli("dose", "--drug", "para", "--units", "2", "--at", "10 minutes ago")
+        _, out2, _ = self.run_cli("--person", "alex", "status")
+        self.assertEqual(out, out2)
+
+    def test_persons_nsaid_does_not_clash_with_default_check(self):
+        self.run_cli("--person", "alex", "dose", "--drug", "beta", "--at", "2 hours ago")
+        rc, out, _ = self.run_cli("check", "--drug", "alpha", "--at", "just then")
+        self.assertTrue(out.startswith("OK:"), out); self.assertNotIn("same day", out)
+
+    def test_default_nsaid_does_not_clash_with_persons_dose(self):
+        self.run_cli("dose", "--drug", "alpha", "--at", "3 hours ago")
+        rc, out, _ = self.run_cli("--person", "alex", "dose", "--drug", "gamma", "--at", "just then")
+        self.assertEqual(rc, 0); self.assertNotIn("BREACH", out); self.assertNotIn("same day", out)
+
+    def test_same_day_nsaid_rule_still_fires_within_a_person(self):
+        self.run_cli("--person", "alex", "dose", "--drug", "beta", "--at", "3 hours ago")
+        rc, out, _ = self.run_cli("--person", "alex", "dose", "--drug", "gamma", "--at", "just then")
+        self.assertIn("BREACH: gamma and beta taken on the same day", out)
+        rc, out, _ = self.run_cli("--person", "alex", "check", "--drug", "gamma", "--at", "just then")
+        self.assertIn("NOT ALLOWED for Alex", out); self.assertIn("same day", out)
+
+    def test_default_output_has_no_person_naming(self):
+        rc, out, _ = self.run_cli("dose", "--drug", "para", "--units", "1", "--at", "1 hour ago")
+        self.assertRegex(out, r"Logged para 500 mg at \w{3} 23 Oct 13:00 \(id e-\d+\)")
+        self.assertNotIn(" for ", out.split("\n")[0])
+        _, out, _ = self.run_cli("check", "--drug", "alpha")
+        self.assertTrue(out.startswith("OK: alpha 7.5 mg at"))
+        _, out, _ = self.run_cli("render", "--days", "1")
+        self.assertTrue(out.startswith("## Friday"))
+        self.assertEqual(self.files(), ["entries.jsonl", "meds.json"])
+        self.assertNotIn("person", c.load()[0])
+
+    def test_default_person_name_resolves_to_default(self):
+        self.run_cli("--person", "Jordan", "dose", "--drug", "para", "--units", "1", "--at", "1 hour ago")
+        self.assertEqual(self.files(), ["entries.jsonl", "meds.json"])
+        self.assertEqual(len(c.doses(c.load())), 1)
+        _, out, _ = self.run_cli("--person", "jordan", "status")
+        self.assertFalse(out.startswith("jordan"))
+
+    def test_unknown_person_refused_and_nothing_written(self):
+        for args in (("dose", "--drug", "para"), ("check", "--drug", "para"), ("log", "--severity", "3"), ("status",), ("render",), ("export", "--start", "2026-10-01", "--end", "2026-10-23"), ("amend", "x", "--void")):
+            rc, out, err = self.run_cli("--person", "casey", *args)
+            self.assertEqual(rc, 1, args)
+            self.assertEqual(err.strip(), "diary: unknown person 'casey'; ask George, never create one")
+        self.assertEqual(self.files(), ["meds.json"])
+
+    def test_drug_without_limits_refused_for_dose_and_check(self):
+        msg = "diary: no limits set for Sam and beta: ask George to set them; children's doses depend on weight and age"
+        for cmd in ("dose", "check"):
+            rc, out, err = self.run_cli("--person", "sam", cmd, "--drug", "beta", "--mg", "200")
+            self.assertEqual((rc, out), (1, "")); self.assertEqual(err.strip(), msg)
+        rc, out, err = self.run_cli("dose", "--person", "kit", "--drug", "para")
+        self.assertEqual(rc, 1); self.assertIn("no limits set for Kit and para", err)
+        self.assertEqual(self.files(), ["meds.json"])
+        # alpha is a default-person drug: Sam has no limits for it either, and para uses Sam's own limits
+        rc, out, err = self.run_cli("--person", "sam", "dose", "--drug", "alpha")
+        self.assertEqual(rc, 1)
+        rc, out, _ = self.run_cli("--person", "sam", "dose", "--drug", "para", "--mg", "400")
+        self.assertIn("BREACH", out); self.assertIn("300 mg per-dose maximum", out)
+
+    def test_missing_ingredient_or_empty_entry_refused(self):
+        tail = ": ask George to set them; children's doses depend on weight and age"
+        cases = [("pat", "combo", None), ("alex", "orphan", "nothere"), ("alex", "bare", None)]
+        for person, drug, what in cases:
+            if (person, drug) == ("pat", "combo"):
+                continue  # pat has para-less combo: covered below
+            for cmd in ("dose", "check"):
+                rc, out, err = self.run_cli("--person", person, cmd, "--drug", drug)
+                self.assertEqual((rc, out), (1, ""), (person, drug))
+                self.assertEqual(err.strip(), f"diary: no limits set for {person.capitalize()} and {what or drug}{tail}")
+        for cmd in ("dose", "check"):  # combo present, ingredient 'para' missing from Pat's map
+            rc, out, err = self.run_cli("--person", "pat", cmd, "--drug", "combo")
+            self.assertEqual(rc, 1); self.assertEqual(err.strip(), f"diary: no limits set for Pat and para{tail}")
+        self.assertEqual(self.files(), ["meds.json"])
+        # a combo whose ingredient has limits is accepted, and counts toward that ingredient
+        rc, out, _ = self.run_cli("--person", "alex", "dose", "--drug", "combo", "--units", "1", "--at", "1 hour ago")
+        self.assertEqual(rc, 0); self.assertIn("para 500 / 4000", out)
+
+    def test_default_unknown_drug_message_unchanged(self):
+        rc, _, err = self.run_cli("dose", "--drug", "mystery")
+        self.assertIn("unknown medication 'mystery'", err)
+
+    def test_amend_cannot_cross_people(self):
+        self.run_cli("dose", "--drug", "para", "--units", "1", "--at", "3 hours ago")
+        self.run_cli("--person", "alex", "dose", "--drug", "para", "--units", "1", "--at", "3 hours ago")
+        did = c.load()[0]["id"]; aid = c.load("alex")[0]["id"]
+        self.assertTrue(aid.startswith("alex-e-")); self.assertFalse(did.startswith("alex"))
+        snap = self.snapshot()
+        rc, _, err = self.run_cli("amend", aid, "--void")
+        self.assertEqual(rc, 1); self.assertIn(f"no entry {aid}", err); self.assertIn("belongs to another person: pass --person", err)
+        rc, _, err = self.run_cli("--person", "alex", "amend", did, "--void")
+        self.assertEqual(rc, 1); self.assertIn(f"no entry {did} for Alex", err); self.assertIn("pass --person", err)
+        rc, _, err = self.run_cli("--person", "sam", "amend", aid, "--void")
+        self.assertEqual(rc, 1)
+        rc, _, err = self.run_cli("amend", "nowhere", "--void")
+        self.assertEqual(err.strip(), "diary: no entry nowhere")
+        self.assertEqual(snap, self.snapshot())
+        rc, _, _ = self.run_cli("--person", "alex", "amend", aid, "--void")
+        self.assertEqual(rc, 0)
+        self.assertEqual(c.load("alex"), []); self.assertEqual(len(c.load()), 1)
+
+    def test_per_person_headers(self):
+        self.run_cli("--person", "sam", "log", "--severity", "4", "--location", "ear", "--at", "1 hour ago")
+        self.run_cli("--person", "sam", "dose", "--drug", "para", "--units", "1", "--at", "1 hour ago")
+        _, out, _ = self.run_cli("--person", "sam", "status"); self.assertEqual(out.splitlines()[0], "Sam's medication status")
+        _, out, _ = self.run_cli("--person", "sam", "render", "--days", "1"); self.assertEqual(out.splitlines()[0], "# Sam's pain and medication diary"); self.assertIn("ear", out)
+        _, out, _ = self.run_cli("--person", "sam", "export", "--start", "2026-10-23", "--end", "2026-10-23")
+        self.assertEqual(out.splitlines()[0], "Clinician summary for Sam 2026-10-23 to 2026-10-23"); self.assertIn("para 240 mg", out)
+        _, out, _ = self.run_cli("--person", "sam", "render", "--date", "2026-01-01"); self.assertEqual(out.strip(), "No entries for Sam in that range.")
+        _, out, _ = self.run_cli("--person", "sam", "log", "--severity", "2"); self.assertIn("Logged pain for Sam at", out)
+        _, out, _ = self.run_cli("--person", "sam", "check", "--drug", "para", "--mg", "240", "--at", "6 hours ago"); self.assertIn("OK: para 240 mg for Sam at", out)
+        _, out, _ = self.run_cli("--person", "sam", "dose", "--drug", "para", "--mg", "240", "--at", "now"); self.assertIn("BREACH", out); self.assertIn("mg for Sam at", out)
+        _, out, _ = self.run_cli("--person", "sam", "check", "--drug", "para", "--mg", "240"); self.assertIn("NOT ALLOWED for Sam:", out)
+        # nothing of Sam's shows for the default person
+        _, out, _ = self.run_cli("render", "--days", "1"); self.assertEqual(out, "No entries in that range.\n")
+
+    def test_legacy_records_belong_to_the_default_person(self):
+        legacy = {"kind": "dose", "drug": "para", "mg": 500, "units": 1, "at": (REF - dt.timedelta(hours=1)).isoformat(timespec="minutes"), "id": "e-1", "logged": REF.isoformat()}
+        with open(os.path.join(c.DATA, "entries.jsonl"), "w") as f:
+            f.write(json.dumps(legacy) + "\n")
+        _, out, _ = self.run_cli("status"); self.assertIn("para 500 / 4000", out)
+        _, out, _ = self.run_cli("--person", "alex", "status"); self.assertIn("para 0 / 4000", out)
+        _, out, _ = self.run_cli("--person", "alex", "render", "--days", "1"); self.assertIn("No entries for Alex", out)
+        # a stray record in a person's file that names someone else is ignored
+        os.makedirs(os.path.join(c.DATA, "people", "alex"))
+        with open(os.path.join(c.DATA, "people", "alex", "entries.jsonl"), "w") as f:
+            f.write(json.dumps(dict(legacy, id="alex-e-9", person="sam")) + "\n" + json.dumps(legacy) + "\n")
+        self.assertEqual(c.load("alex"), [])
+
+    def test_person_flag_position_and_case(self):
+        for args in (("--person", "SAM", "status"), ("status", "--person", "sam"), ("--person", " Sam ", "status", "--person", "sam")):
+            rc, out, _ = self.run_cli(*args)
+            self.assertEqual(rc, 0, args); self.assertEqual(out.splitlines()[0], "Sam's medication status")
+        rc, out, _ = self.run_cli("dose", "--drug", "para", "--mg", "240", "--person", "Sam", "--at", "2 hours ago")
+        self.assertIn("for Sam", out); self.assertEqual(self.files(), ["meds.json", os.path.join("people", "sam", "entries.jsonl")])
+
+    def test_key_validation_and_config_errors(self):
+        with self.assertRaises(ValueError):
+            c.append({"kind": "note"}, "../evil")
+        self.assertEqual(self.files(), ["meds.json"])
+        bad = dict(self.CFG, people={"Jordan": {"drugs": {}}})
+        with open(os.path.join(c.DATA, "meds.json"), "w") as f:
+            json.dump(bad, f)
+        rc, _, err = self.run_cli("--person", "jordan", "status")
+        self.assertEqual(rc, 1); self.assertIn("default_person", err)
+
+    def test_example_config_loads(self):
+        ex = os.path.join(os.path.dirname(__file__), "..", "meds.example.json")
+        cfg = c.load_config(ex)
+        key, disp, drugs = c.resolve_person(cfg, "sam")
+        self.assertEqual((key, disp), ("sam", "Sam")); self.assertEqual(list(drugs), ["paracetamol"])
+        self.assertEqual(c.resolve_person(cfg, "jordan")[0], None)
+        self.assertEqual(c.load_meds(ex), cfg["drugs"])
 
 
 if __name__ == "__main__":

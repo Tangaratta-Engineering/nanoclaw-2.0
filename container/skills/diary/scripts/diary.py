@@ -14,11 +14,21 @@ def when(a, ref):
     return t, note
 
 
+def person(a, need_meds=True):
+    """(key or None for the default person, display name, that person's drugs or None).
+
+    Without --person nothing but the default person's own files is touched (meds.json only if needed)."""
+    if getattr(a, "person", None) is None:
+        return None, None, (c.load_meds(a.meds) if need_meds else None)
+    return c.resolve_person(c.load_config(a.meds), a.person)
+
+
 def cmd_now(a, ref):
     return f"{ref:%A %d %B %Y %H:%M} ({ref:%Z}, {ref.isoformat(timespec='seconds')})"
 
 
 def cmd_log(a, ref):
+    key, disp, _ = person(a, need_meds=False)
     t, note = when(a, ref)
     rec = {"kind": "pain" if a.severity is not None else "note", "at": t.isoformat(timespec="minutes")}
     for k in ("severity", "location", "character", "onset", "duration", "text", "helped", "not_helped", "trigger", "red_flags", "plan"):
@@ -29,9 +39,38 @@ def cmd_log(a, ref):
             rec[k] = v
     if a.severity is not None and not 0 <= a.severity <= 10:
         raise ValueError("severity must be 0-10")
-    c.append(rec)
-    out = f"Logged {rec['kind']} at {c.fmt(t)}" + (f" severity {rec['severity']}/10" if a.severity is not None else "") + f" (id {rec['id']})"
+    c.append(rec, key)
+    out = f"Logged {rec['kind']}{for_(key, disp)} at {c.fmt(t)}" + (f" severity {rec['severity']}/10" if a.severity is not None else "") + f" (id {rec['id']})"
     return out + (f"\nNote: {note}" if note else "")
+
+
+def for_(key, disp):
+    return f" for {disp or key}" if key is not None else ""
+
+
+_LIMIT_KEYS = ("per_dose_max_mg", "min_interval_h", "max_24h_mg", "max_24h_units")
+
+
+def _has_limit(cfg):
+    return bool(cfg.get("stopped")) or any(cfg.get(k) is not None for k in _LIMIT_KEYS)
+
+
+def need_limits(key, disp, drug, meds):
+    """A non-default person never gets a dose logged or checked without real limits for it (and its ingredients)."""
+    if key is None:
+        return
+
+    def refuse(what):
+        raise ValueError(f"no limits set for {disp or key} and {what}: ask George to set them; children's doses depend on weight and age")
+    if drug not in meds:
+        refuse(drug)
+    cfg = meds[drug]
+    groups = list((cfg.get("counts_as") or {}))
+    for g in groups:
+        if g not in meds:
+            refuse(g)
+    if not _has_limit(cfg) and not any(_has_limit(meds[g]) for g in groups):
+        refuse(drug)
 
 
 def report(before, after, meds):
@@ -42,45 +81,50 @@ def report(before, after, meds):
 
 
 def cmd_dose(a, ref):
-    meds = c.load_meds(a.meds)
+    key, disp, meds = person(a)
+    need_limits(key, disp, a.drug.lower(), meds)
     t, note = when(a, ref)
     rec = c.make_dose(a.drug.lower(), meds, mg=a.mg, units=a.units, at=t, ref=ref)
     if a.note:
         rec["text"] = a.note
-    before = c.doses(c.load())
-    c.append(rec)
-    ds = c.doses(c.load())
+    before = c.doses(c.load(key))
+    c.append(rec, key)
+    ds = c.doses(c.load(key))
     lines = report(before, ds, meds)
-    head = f"Logged {rec['drug']} {rec['mg']:g} mg at {c.fmt(t)} (id {rec['id']})"
+    head = f"Logged {rec['drug']} {rec['mg']:g} mg{for_(key, disp)} at {c.fmt(t)} (id {rec['id']})"
     out = lines + [head] + ([f"Note: {note}"] if note else []) + c.status(ds, meds, ref)
     return "\n".join(out)
 
 
 def cmd_check(a, ref):
     """What would happen if a dose were taken now (or at --at)? Nothing is recorded."""
-    meds = c.load_meds(a.meds)
+    key, disp, meds = person(a)
+    need_limits(key, disp, a.drug.lower(), meds)
     t, _ = when(a, ref)
-    ds = c.doses(c.load())
+    ds = c.doses(c.load(key))
     cand = dict(c.make_dose(a.drug.lower(), meds, mg=a.mg, units=a.units, at=t, ref=ref), id="candidate")
     cand["t"] = t
     fs = [f for f in c.evaluate(ds + [cand], meds) if f[0] == "candidate"]
     if any(f[3] == "breach" for f in fs):
-        lines = [f"NOT ALLOWED: {m}" for _, _, m, s in fs if s == "breach"]
+        lines = [f"NOT ALLOWED{for_(key, disp)}: {m}" for _, _, m, s in fs if s == "breach"]
         nxt = c.next_allowed(a.drug.lower(), meds, ds, ref, mg=cand["mg"])
         lines.append("Earliest allowed: " + (c.fmt(nxt) if nxt else "not within 72 h"))
         return "\n".join(lines)
-    return f"OK: {cand['drug']} {cand['mg']:g} mg at {c.fmt(t)} is within the limits on file." + "".join(f"\nNOTE: {m}" for _, _, m, s in fs)
+    return f"OK: {cand['drug']} {cand['mg']:g} mg{for_(key, disp)} at {c.fmt(t)} is within the limits on file." + "".join(f"\nNOTE: {m}" for _, _, m, s in fs)
 
 
 def cmd_status(a, ref):
-    meds = c.load_meds(a.meds)
-    return "\n".join(c.status(c.doses(c.load()), meds, ref))
+    key, disp, meds = person(a)
+    head = [f"{disp or key}'s medication status"] if key is not None else []
+    return "\n".join(head + c.status(c.doses(c.load(key)), meds, ref))
 
 
 def cmd_amend(a, ref):
-    recs = {r["id"]: r for r in c.load()}
+    key, disp, _ = person(a, need_meds=False)
+    recs = {r["id"]: r for r in c.load(key)}
     if a.id not in recs:
-        raise ValueError(f"no entry {a.id}")
+        hint = "; it belongs to another person: pass --person" if c.other_people_with(a.id, key) else ""
+        raise ValueError(f"no entry {a.id}" + (f" for {disp or key}" if key is not None else "") + hint)
     fields = {}
     if a.at:
         fields["at"] = c.parse_when(a.at, ref)[0].isoformat(timespec="minutes")
@@ -92,7 +136,7 @@ def cmd_amend(a, ref):
         fields["voided"] = True
     if not fields:
         raise ValueError("nothing to change")
-    c.append({"kind": "amend", "amends": a.id, "fields": fields, "reason": a.reason or ""})
+    c.append({"kind": "amend", "amends": a.id, "fields": fields, "reason": a.reason or ""}, key)
     return f"Amended {a.id}: {fields} (original kept in the file)"
 
 
@@ -101,7 +145,8 @@ def day_key(r):
 
 
 def cmd_render(a, ref):
-    recs = sorted(c.load(), key=lambda r: r["at"])
+    key, disp, _ = person(a, need_meds=False)
+    recs = sorted(c.load(key), key=lambda r: r["at"])
     since = ref.date() - dt.timedelta(days=a.days - 1)
     if a.date:
         since, until = dt.date.fromisoformat(a.date), dt.date.fromisoformat(a.date)
@@ -109,7 +154,7 @@ def cmd_render(a, ref):
         until = ref.date()
     recs = [r for r in recs if since <= day_key(r) <= until]
     if not recs:
-        return "No entries in that range."
+        return f"No entries for {disp or key} in that range." if key is not None else "No entries in that range."
     out, cur = [], None
     for r in recs:
         d = day_key(r)
@@ -127,16 +172,17 @@ def cmd_render(a, ref):
                 if r.get(k):
                     bits.append(f"{label + ': ' if label else ''}{r[k]}")
             out.append(" ".join(bits))
-    return "\n".join(out).strip()
+    body = "\n".join(out).strip()
+    return f"# {disp or key}'s pain and medication diary\n\n{body}" if key is not None else body
 
 
 def cmd_export(a, ref):
-    meds = c.load_meds(a.meds)
-    recs = [r for r in c.load() if dt.date.fromisoformat(a.start) <= day_key(r) <= dt.date.fromisoformat(a.end)]
+    key, disp, meds = person(a)
+    recs = [r for r in c.load(key) if dt.date.fromisoformat(a.start) <= day_key(r) <= dt.date.fromisoformat(a.end)]
     pains = [r for r in recs if r["kind"] == "pain" and r.get("severity") is not None]
-    ds = c.doses(c.load())
+    ds = c.doses(c.load(key))
     mine = {r["id"] for r in recs}
-    lines = [f"Clinician summary {a.start} to {a.end}", f"Entries: {len(recs)}; pain entries: {len(pains)}"]
+    lines = [f"Clinician summary{for_(key, disp)} {a.start} to {a.end}", f"Entries: {len(recs)}; pain entries: {len(pains)}"]
     days = {}
     for r in pains:
         days.setdefault(day_key(r), []).append(r["severity"])
@@ -157,7 +203,15 @@ def build():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--ref", help="ISO time to treat as 'now' (e.g. the time George's message arrived)")
     ap.add_argument("--meds", help="path to meds.json (default: <data dir>/meds.json)")
+    ap.add_argument("--person", help="whose diary (default: the default person); accepted before or after the sub-command")
     sub = ap.add_subparsers(dest="cmd", required=True)
+    add = sub.add_parser
+
+    def add_parser(name):
+        sp = add(name)
+        sp.add_argument("--person", default=argparse.SUPPRESS, help=argparse.SUPPRESS)  # don't clobber a top-level value
+        return sp
+    sub.add_parser = add_parser
     sub.add_parser("now")
     s = sub.add_parser("log")
     s.add_argument("--at"); s.add_argument("--severity", type=float)
