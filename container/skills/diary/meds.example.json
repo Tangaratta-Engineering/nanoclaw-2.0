@@ -1,4 +1,5 @@
 {
+  "default_person": "jordan",
   "drugs": {
     "paracetamol": {
       "unit_mg": 500,
@@ -12,6 +13,38 @@
       "per_dose_max_mg": 400,
       "min_interval_h": 6,
       "max_24h_mg": 1200
+    }
+  },
+  "people": {
+    "alex": {
+      "display_name": "Alex",
+      "drugs": {
+        "paracetamol": {
+          "unit_mg": 500,
+          "min_interval_h": 4,
+          "max_24h_mg": 4000,
+          "soft_24h_mg": 3000
+        },
+        "ibuprofen": {
+          "class": "nsaid",
+          "unit_mg": 200,
+          "per_dose_max_mg": 400,
+          "min_interval_h": 6,
+          "max_24h_mg": 1200
+        }
+      }
+    },
+    "sam": {
+      "display_name": "Sam",
+      "_note": "EXAMPLE ONLY: placeholder values for a ~20 kg child; real limits must come from a pharmacist/doctor or the packet",
+      "drugs": {
+        "paracetamol": {
+          "unit_mg": 240,
+          "per_dose_max_mg": 300,
+          "min_interval_h": 4,
+          "max_24h_mg": 1200
+        }
+      }
     }
   }
 }
