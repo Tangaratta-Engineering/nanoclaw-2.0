@@ -13,12 +13,13 @@ class Gmail:
     """Tiny in-memory Gmail: one thread with a message from Sam, drafts, sends."""
     def __init__(self):
         self.drafts, self.sent, self.n = {}, [], 0
+        self.extra = []  # further thread messages after Sam's
 
     def __call__(self, method, path, body=None):
         if path == "/profile":
             return {"emailAddress": "george@example.com"}
         if path.startswith("/threads/"):
-            return {"messages": [{"id": "m1", "payload": {"headers": hdrs(From="Sam <sam@acme.com>", To="george@example.com", Subject="Quote", Message_ID="<a@x>")}}]}
+            return {"messages": [{"id": "m1", "internalDate": "1800000000000", "payload": {"headers": hdrs(From="Sam <sam@acme.com>", To="george@example.com", Subject="Quote", Message_ID="<a@x>")}}] + self.extra}
         if path == "/drafts" and method == "POST":
             self.n += 1
             self.drafts[f"d{self.n}"] = body["message"]["raw"]
@@ -48,7 +49,34 @@ class T(unittest.TestCase):
         open(self.body, "w").write("Thanks Sam, yes please go ahead.")
 
     def create(self, **kw):
-        return d.cmd_create(NS(thread="t1", body_file=self.body, to=kw.get("to")), self.g)
+        return d.cmd_create(NS(thread="t1", body_file=self.body, to=kw.get("to"), force=kw.get("force", False)), self.g)
+
+    def george_reply(self, ms="1800003600000"):
+        return {"id": "m2", "internalDate": ms, "labelIds": ["SENT"], "payload": {"headers": hdrs(From="george@example.com", To="sam@acme.com", Subject="Re: Quote")}}
+
+    def test_create_refused_when_george_replied_last(self):
+        self.g.extra = [self.george_reply()]
+        with self.assertRaises(g.GmailError) as c:
+            self.create()
+        self.assertIn("George already replied on 2027-01-15", str(c.exception))
+        self.assertIn("no draft created", str(c.exception))
+        self.assertEqual(self.g.drafts, {})
+        self.create(force=True)
+        self.assertEqual(list(self.g.drafts), ["d1"])
+
+    def test_create_allowed_when_someone_else_replied_after_george(self):
+        later = {"id": "m3", "internalDate": "1800007200000", "payload": {"headers": hdrs(From="Sam <sam@acme.com>", To="george@example.com", Subject="Re: Quote")}}
+        self.g.extra = [self.george_reply(), later]
+        self.assertIn("created", self.create())
+
+    def test_unsent_george_draft_is_not_a_reply(self):
+        draft = {"id": "m4", "internalDate": "1800003600000", "labelIds": ["DRAFT"], "payload": {"headers": hdrs(From="george@example.com", To="sam@acme.com", Subject="Re: Quote")}}
+        self.g.extra = [draft]
+        self.assertIn("created", self.create())
+
+    def test_new_unaffected_by_thread_state(self):
+        self.g.extra = [self.george_reply()]
+        self.assertIn("created", d.cmd_new(NS(to="rebecca@school.edu", subject="Hi", body_file=self.body), self.g))
 
     def test_send_requires_card(self):
         self.create()

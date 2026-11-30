@@ -4,6 +4,7 @@
 Safety rules enforced here, not just in prose:
 - replies only go to people already on that thread; a NEW email (`new`) goes to exactly one recipient, no Cc/Bcc;
 - plain text, no attachments;
+- a reply draft is refused when George's own message is already the latest in the thread (`--force` overrides);
 - a draft can be sent only if its current text is exactly what `card` last displayed;
 - at most MAX_SENDS_PER_DAY sends per day.
 """
@@ -15,6 +16,7 @@ import os
 import sys
 import time
 import urllib.parse
+from email.utils import parsedate_to_datetime
 from email.message import EmailMessage
 from email.utils import getaddresses
 
@@ -54,8 +56,11 @@ def addrs(value):
 def thread_info(call, thread_id):
     me = call("GET", "/profile")["emailAddress"].lower()
     t = call("GET", f"/threads/{thread_id}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Reply-To&metadataHeaders=Subject&metadataHeaders=Message-ID&metadataHeaders=References")
-    people, last_in = set(), None
+    people, last_in, latest = set(), None, None
     for m in t.get("messages", []):
+        # unsent drafts show up in thread metadata; they are not replies
+        if "DRAFT" not in m.get("labelIds", []) and (latest is None or msg_ms(m) >= msg_ms(latest)):
+            latest = m
         for h in ("From", "To", "Cc"):
             people.update(addrs(g.header(m, h)))
         if me not in addrs(g.header(m, "From")):
@@ -63,7 +68,18 @@ def thread_info(call, thread_id):
     people.discard(me)
     if not last_in:
         raise g.GmailError("no incoming message in that thread to reply to")
-    return me, people, last_in
+    return me, people, last_in, latest
+
+
+def msg_ms(m):
+    try:
+        return int(m["internalDate"])
+    except (KeyError, TypeError, ValueError):
+        pass
+    try:
+        return int(parsedate_to_datetime(g.header(m, "Date")).timestamp() * 1000)
+    except (TypeError, ValueError):
+        return 0
 
 
 def build_raw(to, subject, body, msg_id, refs):
@@ -88,7 +104,11 @@ def cmd_create(a, call):
     body = open(a.body_file, encoding="utf-8").read().strip()
     if not body:
         raise g.GmailError("empty draft body")
-    me, people, last_in = thread_info(call, a.thread)
+    me, people, last_in, latest = thread_info(call, a.thread)
+    if not getattr(a, "force", False) and (me in addrs(g.header(latest, "From")) or "SENT" in latest.get("labelIds", [])):
+        ms = msg_ms(latest)
+        when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(ms / 1000)) if ms else g.header(latest, "Date") or "an earlier time"
+        raise g.GmailError(f"George already replied on {when}; no draft created")
     reply_to = addrs(g.header(last_in, "Reply-To")) or addrs(g.header(last_in, "From"))
     to = [x for x in (a.to or reply_to) if x != me]
     stranger = [x for x in (x.lower() for x in to) if x not in people]
@@ -191,7 +211,7 @@ def main(argv=None, call=g.call):
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("new"); s.add_argument("--to", required=True); s.add_argument("--subject", required=True); s.add_argument("--body-file", required=True)
-    s = sub.add_parser("create"); s.add_argument("--thread", required=True); s.add_argument("--body-file", required=True); s.add_argument("--to", action="append")
+    s = sub.add_parser("create"); s.add_argument("--thread", required=True); s.add_argument("--body-file", required=True); s.add_argument("--to", action="append"); s.add_argument("--force", action="store_true", help="draft anyway although George's message is the latest")
     for n in ("card", "send"):
         s = sub.add_parser(n); s.add_argument("draft")
     s = sub.add_parser("edit"); s.add_argument("draft"); s.add_argument("--body-file", required=True)

@@ -16,7 +16,7 @@ For every email decide exactly one `action`:
 Rules:
 - When unsure between IGNORE/READ and anything else, choose **DECIDE** and say why. Never IGNORE something with an amount, a due date, a person's question or an attachment.
 - Quote amounts, dates, references and account numbers **exactly** as they appear; never compute or guess them. If a field is missing, say `null`.
-- `already_replied: true` means George answered the thread: do not create a REPLY unless the latest message asks something new.
+- `already_replied: true` means George has sent a message in that thread after this email arrived (`george_last_sent` says when; sent mail is checked over at least the last 24 hours). Do NOT create a REPLY or a draft for it, whatever the latest message asks: classify it with the actions above (READ, or whichever fits) and say "already answered by George" in `why`, mentioning `george_last_sent`.
 - Check each item against the open ledger rows (same `thread_id` or same payee+amount): update it instead of creating a duplicate.
 - Give every item a `confidence` (high/medium/low) and a `why` (one line).
 

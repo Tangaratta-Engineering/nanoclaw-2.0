@@ -39,7 +39,7 @@ $D edit <draft id> --body-file new.txt                   # revise; the card must
 $D send <draft id>                                       # only after George pressed Send on that card
 ```
 
-Enforced in code: a reply goes only to people already on the thread; a new email (`new`) goes to exactly one recipient (no lists, no Cc/Bcc) and its card says "NEW EMAIL" and warns when the address is not in George's mail history, so check it. Both are plain text, no attachments. `send` fails unless the draft's current text is exactly what `card` last printed; at most 10 sends a day.
+Enforced in code: a reply goes only to people already on the thread; a new email (`new`) goes to exactly one recipient (no lists, no Cc/Bcc) and its card says "NEW EMAIL" and warns when the address is not in George's mail history, so check it. Both are plain text, no attachments. `send` fails unless the draft's current text is exactly what `card` last printed; at most 10 sends a day. `create` refuses ("George already replied on <date>; no draft created") when George's own message is the latest in the thread, unless `--force`.
 
 ## `inbox-calendar`
 
