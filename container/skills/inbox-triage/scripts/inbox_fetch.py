@@ -8,7 +8,7 @@ import re
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from email.utils import parseaddr
+from email.utils import parseaddr, parsedate_to_datetime
 
 sys.path.insert(0, os.path.dirname(__file__))
 import inbox_gmail as g  # noqa: E402
@@ -87,7 +87,35 @@ def pdf_text(call_fn, msg_id, att, limit=2000):
         return f"[pdf unreadable: {type(e).__name__}]"
 
 
-def build_entry(msg, call_fn, me, replied_threads, body_limit):
+def msg_time_ms(msg):
+    """When a message arrived, in epoch ms: Gmail's internalDate, else the Date header, else 0."""
+    try:
+        return int(msg["internalDate"])
+    except (KeyError, TypeError, ValueError):
+        pass
+    try:
+        return int(parsedate_to_datetime(g.header(msg, "Date")).timestamp() * 1000)
+    except (TypeError, ValueError):
+        return 0
+
+
+def iso_utc(ms):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ms / 1000))
+
+
+def last_sent_by_thread(call_fn, stubs, thread_ids, cap=50):
+    """thread id -> internalDate (ms) of George's newest sent message in that thread, for the threads asked about."""
+    wanted = [m for m in stubs if m.get("threadId") in thread_ids][:cap]
+    with ThreadPoolExecutor(6) as ex:
+        metas = list(ex.map(lambda m: call_fn("GET", f"/messages/{m['id']}?format=minimal"), wanted))
+    last = {}
+    for stub, meta in zip(wanted, metas):
+        t = msg_time_ms(meta)
+        last[stub["threadId"]] = max(last.get(stub["threadId"], 0), t)
+    return last
+
+
+def build_entry(msg, call_fn, me, sent_at, body_limit):
     subj = g.header(msg, "Subject")
     name, addr = parseaddr(g.header(msg, "From"))
     body = g.body_text(msg, body_limit)
@@ -101,7 +129,8 @@ def build_entry(msg, call_fn, me, replied_threads, body_limit):
         "attachments": [{k: v for k, v in a.items() if k != "attachment_id"} for a in atts],
         "bulk": bool(g.header(msg, "List-Unsubscribe")) or bool(labels & BULK_LABELS) or g.header(msg, "Precedence").lower() == "bulk",
         "automated": auto, "unread": "UNREAD" in labels,
-        "already_replied": msg["threadId"] in replied_threads,
+        "already_replied": sent_at.get(msg["threadId"], 0) > msg_time_ms(msg),
+        "george_last_sent": iso_utc(sent_at[msg["threadId"]]) if sent_at.get(msg["threadId"]) else None,
         "hints": hints(subj, body),
         "gmail_link": f"https://mail.google.com/mail/u/0/#inbox/{msg['threadId']}",
     }
@@ -142,10 +171,13 @@ def run(args, call_fn=g.call):
     seen = set(state.get("seen", []))
 
     ids = [m["id"] for m in list_ids(call_fn, f"in:inbox%20after:{since}")]
-    sent = {m["threadId"] for m in list_ids(call_fn, f"in:sent%20after:{since}")}
+    # Sent mail is looked up over at least 24h so a reply sent just before the last run still counts.
+    sent_since = min(since, now - 24 * 3600)
+    sent_stubs = list_ids(call_fn, f"in:sent%20after:{sent_since}")
     new_ids = [i for i in ids if i not in seen]
     with ThreadPoolExecutor(6) as ex:
         msgs = list(ex.map(lambda i: call_fn("GET", f"/messages/{i}?format=full"), new_ids))
+    sent = last_sent_by_thread(call_fn, sent_stubs, {m["threadId"] for m in msgs})
     rules = load_rules(args.rules)
     kept, skipped = [], []
     for m in msgs:
