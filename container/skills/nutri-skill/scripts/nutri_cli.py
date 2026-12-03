@@ -9,6 +9,7 @@ All output is JSON to stdout; errors go to stderr.
 import argparse
 import json
 import os
+import re
 import sys
 from datetime import date, datetime
 from pathlib import Path
@@ -59,6 +60,16 @@ MAX_LOG_ITEMS = 20
 AI_FAILURE_CODES = ("AI_NO_RESULT", "AI_ESTIMATE_FAILED")
 
 
+def _positive_int(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a whole number")
+    if number <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return number
+
+
 def get_today_sydney() -> date:
     """Get today's date in Sydney timezone."""
     return datetime.now(TZ).date()
@@ -88,7 +99,8 @@ def api_call(
     """
     url = f"{NUTRI_API_URL}{path}"
     # log-items may run one `claude -p` estimate per item inside the API, so allow longer.
-    if path == "/meals/log-items":
+    # rematch (log --reject) can run the same AI tier, so it gets the same allowance.
+    if path == "/meals/log-items" or re.fullmatch(r"/meals/\d+/rematch", path):
         timeout = httpx.Timeout(300.0)
     else:
         timeout = httpx.Timeout(60.0 if json_data else 10.0)
@@ -299,9 +311,7 @@ def _validate_item(raw: Any) -> dict:
         raise ValueError(f"Item {name!r}: quantity must be greater than 0")
     unit = str(raw.get("unit") or "").strip().lower()
     if unit not in LOG_UNITS:
-        raise ValueError(
-            f"Item {name!r}: unit {unit!r} is not one of {', '.join(LOG_UNITS)}"
-        )
+        raise ValueError(f"Item {name!r}: unit {unit!r} is not one of {', '.join(LOG_UNITS)}")
     return {"name": name, "quantity": quantity, "unit": unit}
 
 
@@ -338,8 +348,69 @@ def _log_items_exit_code(result: dict[str, Any]) -> int:
     return EXIT_ERROR
 
 
+MAX_REASON_CHARS = 300
+
+
+def _reject_exit_code(result: dict[str, Any]) -> int:
+    """0 if the rematch logged; 3 on an AI failure code; 1 for any other failure."""
+    if result.get("status") == "logged":
+        return EXIT_SUCCESS
+    if (result.get("error") or {}).get("code") in AI_FAILURE_CODES:
+        return EXIT_AI_FAILURE
+    return EXIT_ERROR
+
+
+def cmd_log_reject(args) -> None:
+    """Veto the match of an already-logged item; the API picks the replacement."""
+    conflicting = [
+        flag
+        for flag, value in (
+            ("--recipe", args.recipe),
+            ("--servings", args.servings),
+            ("--name", args.name),
+            ("--quantity", args.quantity),
+            ("--unit", args.unit),
+            ("--item", args.item),
+            ("--items-json", args.items_json),
+            ("--meal", args.meal),
+        )
+        if value
+    ]
+    if conflicting:
+        error_json(
+            "--reject cannot be combined with " + ", ".join(conflicting),
+            "INVALID_ARGS",
+        )
+    reason = (args.reason or "").strip() or None
+    if reason and len(reason) > MAX_REASON_CHARS:
+        error_json(f"--reason must be at most {MAX_REASON_CHARS} characters", "INVALID_ARGS")
+
+    try:
+        result = api_call(
+            "POST", f"/meals/{args.reject}/rematch", with_person(args, {"reason": reason})
+        )
+    except httpx.HTTPStatusError as e:
+        # PERSON_NOT_FOUND already exited inside api_call; surface the API's code and detail.
+        body = _error_body(e.response)
+        error_json(
+            body.get("detail") or str(e),
+            body.get("code") or f"HTTP_{e.response.status_code}",
+        )
+    except Exception as e:
+        error_json(str(e), "LOG_ERROR")
+    # Print the API response unchanged so the agent sees the outcome and any warnings.
+    output_json(result, _reject_exit_code(result))
+
+
 def cmd_log(args) -> None:
     """Log a meal: food items (the API picks the source) or a saved recipe."""
+    if args.reject is not None:
+        cmd_log_reject(args)
+        return
+    if args.reason is not None:
+        error_json("--reason only applies to --reject", "INVALID_ARGS")
+    if not args.meal:
+        args._log_parser.error("the following arguments are required: --meal")
     try:
         if args.recipe:
             if args.name or args.item or args.items_json or args.quantity or args.unit:
@@ -480,9 +551,7 @@ def cmd_water(args) -> None:
 def cmd_weight(args) -> None:
     """Log a body weight entry (kg)."""
     if args.kg is None:
-        error_json(
-            "Provide --kg, or use 'weight history' / 'weight delete ID'", "MISSING_KG"
-        )
+        error_json("Provide --kg, or use 'weight history' / 'weight delete ID'", "MISSING_KG")
     payload: dict[str, Any] = {"weight_kg": args.kg}
     if args.at:
         payload["logged_at"] = args.at
@@ -546,9 +615,7 @@ def cmd_summary(args) -> None:
     """Show today's summary vs target."""
     try:
         query_date = args.date or get_today_sydney().isoformat()
-        report = api_call(
-            "GET", "/reports/summary", params=with_person(args, {"date": query_date})
-        )
+        report = api_call("GET", "/reports/summary", params=with_person(args, {"date": query_date}))
         output_json(report)
     except Exception as e:
         error_json(str(e), "SUMMARY_ERROR")
@@ -592,9 +659,7 @@ def cmd_recipe_save(args) -> None:
             for ingredient_str in args.ingredients.split(","):
                 parts = ingredient_str.strip().split(":")
                 if len(parts) != 2:
-                    error_json(
-                        f"Invalid ingredient format: {ingredient_str}", "INVALID_FORMAT"
-                    )
+                    error_json(f"Invalid ingredient format: {ingredient_str}", "INVALID_FORMAT")
                 food_name, qty_unit = parts
                 # Parse quantity and unit
                 qty_parts = qty_unit.rsplit(maxsplit=1)
@@ -913,9 +978,7 @@ def main():
     # Copy for subparsers: SUPPRESS keeps a top-level --person from being
     # overwritten by the subparser's default when the flag is given before the command.
     person_parent = argparse.ArgumentParser(add_help=False)
-    person_parent.add_argument(
-        "--person", default=argparse.SUPPRESS, help="Person name"
-    )
+    person_parent.add_argument("--person", default=argparse.SUPPRESS, help="Person name")
     subparsers = parser.add_subparsers(dest="command", help="Command to run")
 
     # log command
@@ -936,13 +999,27 @@ def main():
             "Output: the API JSON, unchanged. Each item has status logged|failed.\n"
             "Exit codes: 0 all items logged; 3 some item failed with AI_NO_RESULT or\n"
             "AI_ESTIMATE_FAILED (JSON still on stdout); 1 other failures; 2 unknown\n"
-            "--person (PERSON_NOT_FOUND, JSON on stderr).\n"
+            "--person (PERSON_NOT_FOUND, JSON on stderr).\n\n"
+            "Veto a wrong match (the API picks the replacement; never pick it yourself):\n"
+            "  log --reject 123 --reason 'chicken tenders are not 16 kcal'\n"
+            "Use the meal_id returned by the log call. Only --reason and --person may be\n"
+            "combined; --meal is not allowed. Output: one item result (status logged|failed,\n"
+            "warnings, replaced_meal_id), unchanged. Exit codes: 0 replaced; 3 failed with\n"
+            "AI_NO_RESULT/AI_ESTIMATE_FAILED (old meal untouched); 1 other failure, or an API\n"
+            "error on stderr with its code (NOTHING_TO_REJECT, REMATCH_LIMIT, NOT_FOUND);\n"
+            "2 PERSON_NOT_FOUND.\n\n"
             "Units: " + ", ".join(LOG_UNITS) + f". Max {MAX_LOG_ITEMS} items per call."
         ),
     )
+    # Required unless --reject; checked in cmd_log so a plain `log` still fails as before.
+    log_parser.add_argument("--meal", choices=["breakfast", "lunch", "dinner", "snack"])
     log_parser.add_argument(
-        "--meal", required=True, choices=["breakfast", "lunch", "dinner", "snack"]
+        "--reject",
+        type=_positive_int,
+        metavar="MEAL_ID",
+        help="Veto the match of this logged meal; the API re-matches it (max 3 times)",
     )
+    log_parser.add_argument("--reason", help="Why the match is wrong (only with --reject)")
     log_parser.add_argument("--recipe", help="Saved recipe name (use with --servings)")
     log_parser.add_argument("--servings", help="Recipe servings (default 1)")
     log_parser.add_argument("--name", help="Food name, e.g. 'meat pie' (single item)")
@@ -959,7 +1036,7 @@ def main():
         metavar="JSON",
         help='JSON array: \'[{"name":"chicken","quantity":150,"unit":"g"}]\'',
     )
-    log_parser.set_defaults(func=cmd_log)
+    log_parser.set_defaults(func=cmd_log, _log_parser=log_parser)
 
     # photo command
     photo_parser = subparsers.add_parser(
@@ -977,9 +1054,7 @@ def main():
     photo_parser.set_defaults(func=cmd_photo)
 
     # water command
-    water_parser = subparsers.add_parser(
-        "water", help="Log water", parents=[person_parent]
-    )
+    water_parser = subparsers.add_parser("water", help="Log water", parents=[person_parent])
     water_parser.add_argument("--ml", type=int, required=True, help="Volume in ml")
     water_parser.set_defaults(func=cmd_water)
 
@@ -995,9 +1070,7 @@ def main():
     weight_history = weight_subparsers.add_parser(
         "history", help="Weight over time", parents=[person_parent]
     )
-    weight_history.add_argument(
-        "--days", type=int, default=30, help="Days back (1-3650)"
-    )
+    weight_history.add_argument("--days", type=int, default=30, help="Days back (1-3650)")
     weight_history.set_defaults(func=cmd_weight_history)
 
     weight_delete = weight_subparsers.add_parser("delete", help="Delete a weight entry")
@@ -1006,9 +1079,7 @@ def main():
 
     # person commands
     person_cmd_parser = subparsers.add_parser("person", help="Manage people")
-    person_subparsers = person_cmd_parser.add_subparsers(
-        dest="person_cmd", required=True
-    )
+    person_subparsers = person_cmd_parser.add_subparsers(dest="person_cmd", required=True)
 
     person_list = person_subparsers.add_parser("list", help="List people")
     person_list.set_defaults(func=cmd_person_list)
@@ -1033,9 +1104,7 @@ def main():
     summary_parser.set_defaults(func=cmd_summary)
 
     # week command
-    week_parser = subparsers.add_parser(
-        "week", help="Show 7-day summary", parents=[person_parent]
-    )
+    week_parser = subparsers.add_parser("week", help="Show 7-day summary", parents=[person_parent])
     week_parser.set_defaults(func=cmd_week)
 
     # recipe commands
@@ -1095,9 +1164,7 @@ def main():
     food_add.add_argument("--entry-type", choices=["food", "drink"])
     food_add.set_defaults(func=cmd_food_add_manual)
 
-    food_add_ocr = food_subparsers.add_parser(
-        "add-from-ocr", help="Add food from OCR confirmation"
-    )
+    food_add_ocr = food_subparsers.add_parser("add-from-ocr", help="Add food from OCR confirmation")
     food_add_ocr.add_argument("--name", required=True)
     food_add_ocr.add_argument(
         "--serving-type",
@@ -1125,14 +1192,10 @@ def main():
     target_parser = subparsers.add_parser("target", help="Manage daily targets")
     target_subparsers = target_parser.add_subparsers(dest="target_cmd", required=True)
 
-    target_show = target_subparsers.add_parser(
-        "show", help="Show target", parents=[person_parent]
-    )
+    target_show = target_subparsers.add_parser("show", help="Show target", parents=[person_parent])
     target_show.set_defaults(func=cmd_target_show)
 
-    target_set = target_subparsers.add_parser(
-        "set", help="Set target", parents=[person_parent]
-    )
+    target_set = target_subparsers.add_parser("set", help="Set target", parents=[person_parent])
     target_set.add_argument("--kcal", type=float)
     target_set.add_argument("--protein", type=float)
     target_set.add_argument("--fibre", type=float)
@@ -1144,9 +1207,7 @@ def main():
     edit_parser = subparsers.add_parser("edit", help="Edit meal log")
     edit_parser.add_argument("log_id", type=int)
     edit_parser.add_argument("--servings", type=float)
-    edit_parser.add_argument(
-        "--meal", choices=["breakfast", "lunch", "dinner", "snack"]
-    )
+    edit_parser.add_argument("--meal", choices=["breakfast", "lunch", "dinner", "snack"])
     edit_parser.add_argument("--kcal", type=float)
     edit_parser.add_argument("--protein", type=float)
     edit_parser.add_argument("--fat", type=float)

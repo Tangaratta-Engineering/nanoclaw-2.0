@@ -51,7 +51,7 @@ Rules:
 
 ### Reading the result
 
-The CLI prints the API JSON unchanged: `logged_count`, `failed_count` and one entry per item in `items`. Each item has `status` (`logged` or `failed`), and when logged: `source_tier` (`own_food`, `open_food_facts`, `ai_estimate`), `matched_food_name`, `matched_brand`, `meal_id`, `kcal`, `protein_g`, `fat_g`, `carbs_g`, `fibre_g`, `estimated`, `confidence`, `notes`.
+The CLI prints the API JSON unchanged: `logged_count`, `failed_count` and one entry per item in `items`. Each item has `status` (`logged` or `failed`), and when logged: `source_tier` (`own_food`, `open_food_facts`, `ai_estimate`), `matched_food_name`, `matched_brand`, `meal_id`, `kcal`, `protein_g`, `fat_g`, `carbs_g`, `fibre_g`, `estimated`, `confidence`, `notes`, `warnings`.
 
 Report every item with its tier and matched product, and its calories:
 
@@ -60,6 +60,25 @@ Report every item with its tier and matched product, and its calories:
 - `ai_estimate`: "Estimated by AI (medium confidence): ~320 kcal" (use the item's `confidence`)
 
 If an item has `notes` that explain a fallback (for example why a database match was skipped), mention them briefly. Users can correct any entry with `/nutri_edit` or `/nutri_delete` (use the item's `meal_id`).
+
+### Check each logged item, and veto implausible matches
+
+After every `log`, glance at each logged item. If the `kcal` for that quantity is implausible for that food (3 chicken tenders are roughly 250 to 400 kcal, not 16; a meat pie is not 12 kcal), or the item has a non-empty `warnings` list, veto the match:
+
+```
+python3 scripts/nutri_cli.py log --reject 123 --reason "3 chicken tenders at 16 kcal is far too low"
+```
+
+Rules:
+
+- Use the `meal_id` returned for that item by the `log` call. Never guess or invent an id.
+- **You only veto; the API picks the replacement** (next candidate, else an AI estimate). Never choose the new match yourself, and never re-log the item by hand (or `edit` its macros) to "fix" it.
+- At most twice per item (the API allows 3 rematches per meal in total). Use the `meal_id` from each rematch response for the next one (`replaced_meal_id` shows what it replaced). `--reason` is optional but give a short one; `--meal` and food flags are not allowed with `--reject`. Add `--person` as for the original log.
+- The output is one item result like those in `log`: `status`, `source_tier`, `matched_food_name`, `matched_brand`, `meal_id`, `kcal`, `warnings`, `replaced_meal_id`. Run the same plausibility check on it.
+- Then tell the user what was replaced and why: old match -> new match, kcal before and after ("Replaced Chicken Tenders (Brand X, 16 kcal) with Chicken Tenders (Brand Y, 310 kcal) because 16 kcal looked far too low").
+- If the result has `status: "failed"` (exit 3 for `AI_NO_RESULT` / `AI_ESTIMATE_FAILED`, or exit 1), the original meal is still logged unchanged. Report that and ask for the brand or packet values as in "When an item fails".
+- Error exits (JSON with `code` on stderr, exit 1): `NOTHING_TO_REJECT` means the meal came from an AI estimate, a recipe or a photo, so there is no match to veto: use `/nutri_edit` if the numbers need fixing. `REMATCH_LIMIT` means it has been rematched 3 times: stop, tell the user, and offer `/nutri_edit`. `NOT_FOUND`: tell the user, do not retry.
+- A vetoed Open Food Facts product is remembered (denylisted) and won't be matched in future logs. George can review or undo this list through the API (`GET /rejected-matches`, `DELETE /rejected-matches/{id}`); there is no CLI for it yet.
 
 ### When an item fails
 
@@ -220,6 +239,8 @@ python3 scripts/nutri_cli.py log --meal breakfast --recipe "Protein Porridge"
 ```
 
 **Exit codes:** 0 every item logged; 3 some item failed with `AI_NO_RESULT` / `AI_ESTIMATE_FAILED` (JSON still printed); 1 other failure (network, 5xx, `INTERNAL_ERROR` item); 2 `PERSON_NOT_FOUND`.
+
+**Veto a wrong match:** `log --reject <meal_id> [--reason TEXT]` (see "Check each logged item"). Exit codes: 0 replaced; 3 failed on AI (original kept); 1 other failure or API error with its `code` on stderr (`NOTHING_TO_REJECT`, `REMATCH_LIMIT`, `NOT_FOUND`); 2 `PERSON_NOT_FOUND`.
 
 ---
 
@@ -599,8 +620,9 @@ Delete a meal log (hard delete).
 1. User describes what they ate; the skill runs a single `log` call with every item (generic names, sensible quantities)
 2. The API logs each item from the user's own foods, else Open Food Facts, else an AI estimate, and returns what it did
 3. The reply lists each item with its tier and matched product ("Logged Meat Pie (Mrs Mac's) from Open Food Facts"), and for estimates "Estimated by AI (medium confidence): ~320 kcal"
-4. Failed items (exit 3): relay the API's reason, then ask for the brand, packet values or a label photo, and only then
-5. The user can fix any entry with `/nutri_edit` or remove it with `/nutri_delete`
+4. Check each logged item's kcal and `warnings`; if implausible, `log --reject <meal_id> --reason "..."` (max twice per item) and report old match -> new match with kcal before/after
+5. Failed items (exit 3): relay the API's reason, then ask for the brand, packet values or a label photo, and only then
+6. The user can fix any entry with `/nutri_edit` or remove it with `/nutri_delete`
 
 ### Recipe Save Flow
 1. User types `/nutri_recipe save "MyRecipe" "Oats" 50 g "Greek Yogurt" 150 g`
@@ -648,6 +670,8 @@ Delete a meal log (hard delete).
 | `AI_NO_RESULT` | 200 (per item) | The AI could not identify the food; item not logged | Exit 3. Relay the reason, then ask for brand, packet values or a label photo |
 | `AI_ESTIMATE_FAILED` | 200 (per item) | The AI call failed; item not logged | Exit 3. Relay the reason, then ask for brand, packet values or a label photo |
 | `NOT_FOUND` | 404 | Resource ID missing | Tell user, don't retry |
+| `NOTHING_TO_REJECT` | 400 | `log --reject` on an AI estimate / recipe / photo meal | Use `/nutri_edit` instead |
+| `REMATCH_LIMIT` | 409 | Meal already rematched 3 times | Stop; tell the user, offer `/nutri_edit` |
 | `VALIDATION_FAILED` | 400 | Bad fields | Check field names/types |
 | `DUPLICATE_ERROR` | 409 | Name already exists | Skip, use existing |
 | `INCOMPATIBLE_UNIT` | 400 | Unit wrong for serving_type | Ask user for compatible unit |

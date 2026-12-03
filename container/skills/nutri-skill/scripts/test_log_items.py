@@ -49,9 +49,12 @@ def _result(*items):
 
 
 def run(argv, api_return=None, api_side_effect=None):
-    with patch.object(sys, "argv", ["nutri_cli.py", *argv]), patch.object(
-        nutri_cli, "api_call", return_value=api_return, side_effect=api_side_effect
-    ) as api:
+    with (
+        patch.object(sys, "argv", ["nutri_cli.py", *argv]),
+        patch.object(
+            nutri_cli, "api_call", return_value=api_return, side_effect=api_side_effect
+        ) as api,
+    ):
         code = 0
         try:
             nutri_cli.main()
@@ -220,9 +223,11 @@ def test_person_not_found_exits_2(capsys):
         "--person",
         "Bob",
     ]
-    with patch.object(sys, "argv", argv), patch(
-        "httpx.Client", return_value=client
-    ), pytest.raises(SystemExit) as exc:
+    with (
+        patch.object(sys, "argv", argv),
+        patch("httpx.Client", return_value=client),
+        pytest.raises(SystemExit) as exc,
+    ):
         nutri_cli.main()
     assert exc.value.code == 2
     err = json.loads(capsys.readouterr().err)
