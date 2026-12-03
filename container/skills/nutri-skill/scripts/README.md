@@ -170,7 +170,30 @@ nutri_cli.py log --meal lunch --items-json '[{"name":"meat pie","quantity":1,"un
 - `1` — other failure (network, 5xx, an `INTERNAL_ERROR` item, invalid arguments)
 - `2` — unknown `--person` (`PERSON_NOT_FOUND`, JSON on stderr)
 
+Each item also carries `warnings` (list of strings, e.g. `"3 item = 16 kcal looks implausible; if wrong run: log --reject 123 --reason ..."`). Warnings never change what was logged.
+
 nutri-api needs the OneCLI credential gateway set up for the AI tier; see `docs/operations.md`.
+
+### `log --reject MEAL_ID [--reason TEXT] [--person NAME]`
+Veto the match of an already-logged item. The API marks the matched Open Food Facts product as rejected, picks the next candidate (else an AI estimate), logs it and removes the old meal. The caller never chooses the replacement. Calls `POST /meals/{MEAL_ID}/rematch` (300 s timeout). `MEAL_ID` must be a positive integer, taken from the `meal_id` of a `log` result. `--reason` (max 300 chars, optional; sent as `null` when omitted) and `--person` are the only other flags allowed; `--meal` and all food/recipe flags are rejected with `INVALID_ARGS`. A meal can be rematched 3 times.
+
+```bash
+nutri_cli.py log --reject 123 --reason "3 chicken tenders at 16 kcal is far too low"
+```
+
+**Output (stdout, API JSON unchanged):**
+```json
+{"name": "chicken tenders", "quantity": 3, "unit": "item", "status": "logged",
+ "source_tier": "open_food_facts", "matched_food_name": "Chicken Tenders", "matched_brand": "Brand Y",
+ "meal_id": 124, "kcal": 310.0, "estimated": false, "confidence": null, "notes": [],
+ "warnings": [], "replaced_meal_id": 123, "error": null}
+```
+
+**Exit codes:**
+- `0` — `status: logged`; the old meal was replaced
+- `3` — `status: failed` with `AI_NO_RESULT` or `AI_ESTIMATE_FAILED` (JSON on stdout; the old meal is untouched, `replaced_meal_id` is null)
+- `1` — other `failed` status (e.g. `INTERNAL_ERROR`, JSON on stdout), or an API error printed on stderr as `{"error": "<detail>", "code": "<code>"}` with `NOTHING_TO_REJECT` (AI estimate / recipe / photo meal), `REMATCH_LIMIT`, `NOT_FOUND` or a validation code; also invalid arguments and network errors
+- `2` — unknown `--person` (`PERSON_NOT_FOUND`, JSON with `known_persons` on stderr)
 
 ### `water --ml <int>`
 Log water intake in ml.
